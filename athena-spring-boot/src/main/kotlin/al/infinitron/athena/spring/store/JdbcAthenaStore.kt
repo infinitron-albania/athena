@@ -1,5 +1,8 @@
 package al.infinitron.athena.spring.store
 
+import al.infinitron.athena.IncidentLookup
+import al.infinitron.athena.IncidentRef
+import al.infinitron.athena.KeyType
 import al.infinitron.athena.report.FlushBatch
 import al.infinitron.athena.report.IncidentSink
 import al.infinitron.athena.report.LocatedDelta
@@ -11,9 +14,10 @@ import tools.jackson.databind.json.JsonMapper
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.UUID
 
 /** Writes flushed batches into the `athena` schema, one transaction per batch. */
-open class JdbcAthenaStore(protected val storage: AthenaStorage) : IncidentSink {
+open class JdbcAthenaStore(protected val storage: AthenaStorage) : IncidentSink, IncidentLookup {
 
     protected val jdbc: JdbcClient = JdbcClient.create(storage.dataSource)
     protected val tx = TransactionTemplate(DataSourceTransactionManager(storage.dataSource))
@@ -100,6 +104,40 @@ open class JdbcAthenaStore(protected val storage: AthenaStorage) : IncidentSink 
             """.trimIndent(),
         ).param("closeAfter", "${batch.closeAfter.seconds} seconds").param("now", ts(batch.now)).update()
     }
+
+    override fun find(id: UUID): IncidentRef? {
+        storage.ensureReady()
+        return jdbc.sql("SELECT id, kind, rule, key_type, key, host(ip) AS ip, user_id, details::text AS details FROM athena.incident WHERE id = :id")
+            .param("id", id)
+            .query { rs, _ ->
+                IncidentRef(
+                    id = rs.getObject("id", UUID::class.java), kind = rs.getString("kind"), rule = rs.getString("rule"),
+                    keyType = KeyType.valueOf(rs.getString("key_type")), key = rs.getString("key"), ip = rs.getString("ip"),
+                    userId = rs.getString("user_id"), details = details(rs.getString("details")),
+                )
+            }
+            .optional().orElse(null)
+    }
+
+    override fun markUnblocked(id: UUID, by: String, at: Instant) {
+        storage.ensureReady()
+        jdbc.sql("UPDATE athena.incident SET unblocked_at = :at, unblocked_by = :by, blocked_until = :at WHERE id = :id")
+            .param("at", ts(at)).param("by", by).param("id", id).update()
+    }
+
+    /** Retention: incidents last seen before [cutoff], and usage and health rows of hours before it. */
+    fun deleteOlderThan(cutoff: Instant) {
+        storage.ensureReady()
+        tx.executeWithoutResult {
+            jdbc.sql("DELETE FROM athena.incident WHERE last_seen < :cutoff").param("cutoff", ts(cutoff)).update()
+            jdbc.sql("DELETE FROM athena.limit_usage WHERE hour < :cutoff").param("cutoff", ts(cutoff)).update()
+            jdbc.sql("DELETE FROM athena.health WHERE hour < :cutoff").param("cutoff", ts(cutoff)).update()
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    protected fun details(text: String?): Map<String, String> =
+        if (text.isNullOrBlank()) emptyMap() else (json.readValue(text, Map::class.java) as Map<String, Any?>).mapValues { it.value.toString() }
 
     protected fun ts(i: Instant): Timestamp = Timestamp.from(i)
 }

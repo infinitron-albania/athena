@@ -1,6 +1,8 @@
 package al.infinitron.athena.spring
 
 import al.infinitron.athena.Athena
+import al.infinitron.athena.IncidentLookup
+import al.infinitron.athena.report.EventKinds
 import al.infinitron.athena.KeyType
 import al.infinitron.athena.limit.BucketStore
 import al.infinitron.athena.limit.CaffeineBucketStore
@@ -28,6 +30,7 @@ import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Conditional
 import org.springframework.context.annotation.Configuration
 import java.time.Clock
+import java.time.Duration
 
 @AutoConfiguration(afterName = ["org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration"])
 @ConditionalOnProperty(prefix = "athena", name = ["enabled"], havingValue = "true", matchIfMissing = true)
@@ -48,7 +51,10 @@ class AthenaAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    fun athena(buffer: EventBuffer, clock: Clock) = Athena(buffer, clock)
+    fun athena(buffer: EventBuffer, clock: Clock, lookup: ObjectProvider<IncidentLookup>, store: BucketStore) =
+        Athena(buffer, clock) { lookup.ifAvailable }.apply {
+            registerUnblockHandler(EventKinds.RATE_LIMIT) { incident, _ -> store.reset(incident.rule, incident.key) }
+        }
 
     @Bean
     @ConditionalOnMissingBean
@@ -98,7 +104,20 @@ class AthenaAutoConfiguration {
                 buffer = buffer, aggregator = IncidentAggregator(policy, clock), usage = usage, geo = geo, sink = store,
                 flushInterval = r.flushInterval, closeAfter = r.closeAfter, clock = clock,
                 geoDbDate = { (geo as? MaxMindGeoLocator)?.dbDate() },
+                daily = { now -> store.deleteOlderThan(now.minus(Duration.ofDays(props.retention.days))) },
             )
+        }
+
+        @Bean
+        @ConditionalOnMissingBean
+        fun athenaQueries(storage: AthenaStorage, worker: ReportingWorker, clock: Clock) = AthenaQueries(storage, worker, clock)
+
+        @Configuration(proxyBeanMethods = false)
+        @ConditionalOnClass(name = ["org.springframework.boot.health.contributor.HealthIndicator"])
+        class Health {
+            @Bean
+            @ConditionalOnMissingBean
+            fun athenaHealthIndicator(worker: ReportingWorker) = AthenaHealthIndicator(worker)
         }
     }
 
