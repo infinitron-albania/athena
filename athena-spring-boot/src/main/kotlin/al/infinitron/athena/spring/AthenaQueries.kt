@@ -83,6 +83,9 @@ data class UsageRow(val rule: String, val hour: Instant, val peakRatio: Double, 
 
 data class ActiveBlock(val incident: IncidentSummary, val blockedUntil: Instant)
 
+/** Totals over every incident the filter matches: requests are the incidents' counts summed; an incident without an IP or a user counts in neither distinct total. */
+data class AthenaSummary(val incidents: Long, val requests: Long, val observedRequests: Long, val distinctIps: Long, val distinctUsers: Long)
+
 data class AthenaHealth(val worker: WorkerHealth, val droppedLast24h: Long)
 
 /** Read-only answers for an admin page. Newest first everywhere. */
@@ -98,22 +101,25 @@ class AthenaQueries(private val storage: AthenaStorage, private val worker: Repo
 
     fun incidents(filter: IncidentFilter, page: Int, size: Int): Page<IncidentSummary> {
         storage.ensureReady()
-        val where = buildString {
-            append("last_seen >= :from AND last_seen < :to")
-            if (filter.kind != null) append(" AND kind = :kind")
-            if (filter.rule != null) append(" AND rule = :rule")
-            if (filter.countryCode != null) append(" AND country_code = :country")
-        }
-        fun JdbcClient.StatementSpec.bind() = param("from", ts(filter.from)).param("to", ts(filter.to))
-            .let { if (filter.kind != null) it.param("kind", filter.kind) else it }
-            .let { if (filter.rule != null) it.param("rule", filter.rule) else it }
-            .let { if (filter.countryCode != null) it.param("country", filter.countryCode) else it }
-
-        val total = jdbc.sql("SELECT count(*) FROM athena.incident WHERE $where").bind().query(Long::class.java).single()
+        val where = where(filter)
+        val total = jdbc.sql("SELECT count(*) FROM athena.incident WHERE $where").bind(filter).query(Long::class.java).single()
         val items = jdbc.sql("SELECT $summaryColumns FROM athena.incident WHERE $where ORDER BY last_seen DESC LIMIT :limit OFFSET :offset")
-            .bind().param("now", ts(clock.instant())).param("limit", size).param("offset", page.toLong() * size)
+            .bind(filter).param("now", ts(clock.instant())).param("limit", size).param("offset", page.toLong() * size)
             .query { rs, _ -> summary(rs) }.list()
         return Page(items, page, size, total)
+    }
+
+    fun summary(filter: IncidentFilter): AthenaSummary {
+        storage.ensureReady()
+        return jdbc.sql(
+            """
+            SELECT count(*) AS incidents, coalesce(sum(count), 0) AS requests, coalesce(sum(observed_count), 0) AS observed,
+                   count(DISTINCT ip) AS ips, count(DISTINCT user_id) AS users
+            FROM athena.incident WHERE ${where(filter)}
+            """.trimIndent(),
+        ).bind(filter).query { rs, _ ->
+            AthenaSummary(rs.getLong("incidents"), rs.getLong("requests"), rs.getLong("observed"), rs.getLong("ips"), rs.getLong("users"))
+        }.single()
     }
 
     fun incident(id: UUID): IncidentDetail? {
@@ -210,6 +216,18 @@ class AthenaQueries(private val storage: AthenaStorage, private val worker: Repo
             attribution = if (latitude != null || rs.getString("country_code") != null) GeoLocator.MAXMIND_ATTRIBUTION else null,
         )
     }
+
+    private fun where(filter: IncidentFilter) = buildString {
+        append("last_seen >= :from AND last_seen < :to")
+        if (filter.kind != null) append(" AND kind = :kind")
+        if (filter.rule != null) append(" AND rule = :rule")
+        if (filter.countryCode != null) append(" AND country_code = :country")
+    }
+
+    private fun JdbcClient.StatementSpec.bind(filter: IncidentFilter) = param("from", ts(filter.from)).param("to", ts(filter.to))
+        .let { if (filter.kind != null) it.param("kind", filter.kind) else it }
+        .let { if (filter.rule != null) it.param("rule", filter.rule) else it }
+        .let { if (filter.countryCode != null) it.param("country", filter.countryCode) else it }
 
     private fun ts(i: Instant) = Timestamp.from(i)
 }

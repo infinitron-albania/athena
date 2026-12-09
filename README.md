@@ -43,7 +43,7 @@ repositories {
 }
 
 dependencies {
-    implementation("al.infinitron.athena:athena-spring-boot:0.1.0")
+    implementation("al.infinitron.athena:athena-spring-boot:0.2.0")
 }
 ```
 
@@ -155,7 +155,8 @@ The result is `UNBLOCKED`, `NOT_FOUND`, or `NOT_SUPPORTED` (no handler for that 
 
 ## Reading the reports
 
-`AthenaQueries` serves an admin page: `incidents(filter, page, size)`, `incident(id)`, `map(from, to)` (incidents
+`AthenaQueries` serves an admin page: `incidents(filter, page, size)`, `summary(filter)` (incidents, requests and
+distinct IPs and users over every incident the filter matches), `incident(id)`, `map(from, to)` (incidents
 grouped at 0.1° with their ids), `usage(from, to)`, `activeBlocks()` and `health()`. Expose it to admins only,
 because it shows IP addresses. The health indicator `athena` is always UP, so ATHENA can never take your app out of
 its load balancer. Its details show the queue size, dropped events, last flush, last error and the GeoIP database

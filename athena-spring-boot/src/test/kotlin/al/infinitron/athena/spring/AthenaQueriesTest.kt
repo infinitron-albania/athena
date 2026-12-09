@@ -47,13 +47,13 @@ class AthenaQueriesTest {
 
     private fun write(
         kind: String = "RATE_LIMIT", rule: String = "auth-login", lastSeen: Instant = now, geo: GeoInfo? = null,
-        blockedUntil: Instant? = null, count: Long = 5,
+        blockedUntil: Instant? = null, count: Long = 5, observed: Long = 0, ip: String? = "203.0.113.9", userId: String? = null,
     ): UUID {
         val id = UUID.randomUUID()
         val delta = IncidentDelta(
-            id = id, isNew = true, kind = kind, rule = rule, keyType = KeyType.IP, key = "k-$id", ip = "203.0.113.9",
-            userId = null, method = "POST", path = "/auth/login", reason = "over the limit", firstSeen = lastSeen,
-            lastSeen = lastSeen, addedCount = count, addedObserved = 0, blockedUntil = blockedUntil, details = emptyMap(),
+            id = id, isNew = true, kind = kind, rule = rule, keyType = KeyType.IP, key = "k-$id", ip = ip,
+            userId = userId, method = "POST", path = "/auth/login", reason = "over the limit", firstSeen = lastSeen,
+            lastSeen = lastSeen, addedCount = count, addedObserved = observed, blockedUntil = blockedUntil, details = emptyMap(),
         )
         store.write(FlushBatch(listOf(LocatedDelta(delta, geo)), emptyList(), 0, now, Duration.ofMinutes(15)))
         return id
@@ -79,6 +79,21 @@ class AthenaQueriesTest {
         val second = queries.incidents(day, page = 1, size = 2)
         assertEquals(listOf(a), second.items.map { it.id })
         assertEquals(3, second.total)
+    }
+
+    @Test
+    fun `the summary counts incidents, requests and distinct addresses and users with the incident filter`() {
+        write(ip = "203.0.113.9", count = 10, observed = 2, geo = london)
+        write(ip = "203.0.113.9", count = 4, userId = "u-1", geo = london)
+        write(ip = "198.51.100.7", count = 1, observed = 3, userId = "u-1", geo = tirana)
+        write(ip = null, count = 2, userId = "u-2", kind = "LOGIN_LOCKOUT", geo = london)
+        write(ip = "192.0.2.1", count = 100, lastSeen = now.minus(Duration.ofDays(3)))
+
+        val day = IncidentFilter(from = now.minus(Duration.ofDays(1)), to = now.plusSeconds(1))
+        assertEquals(AthenaSummary(incidents = 4, requests = 17, observedRequests = 5, distinctIps = 2, distinctUsers = 2), queries.summary(day))
+        assertEquals(AthenaSummary(incidents = 3, requests = 16, observedRequests = 2, distinctIps = 1, distinctUsers = 2), queries.summary(day.copy(countryCode = "GB")))
+        assertEquals(AthenaSummary(incidents = 1, requests = 2, observedRequests = 0, distinctIps = 0, distinctUsers = 1), queries.summary(day.copy(kind = "LOGIN_LOCKOUT")))
+        assertEquals(AthenaSummary(0, 0, 0, 0, 0), queries.summary(day.copy(rule = "nothing")))
     }
 
     @Test
